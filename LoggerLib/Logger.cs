@@ -52,6 +52,7 @@ public static class Logger
     public static bool HasFileBeenCreated { get; private set; }
     
     private static readonly SemaphoreSlim Semaphore = new(1, 1);
+    private static readonly List<KeyValuePair<string, string>> HeaderInfo = [];
     private static FileStream? _stream;
 
     static Logger()
@@ -122,6 +123,29 @@ public static class Logger
         };
     }
 
+    /// <summary>
+    /// Adds a line "<paramref name="key"/>: <paramref name="value"/>" to the header of log files created afterwards,
+    /// below the default information (e.g. the app name or version).
+    /// </summary>
+    public static void AddHeaderInfo(string key, string value)
+    {
+        lock (HeaderInfo)
+        {
+            HeaderInfo.Add(new KeyValuePair<string, string>(key, value));
+        }
+    }
+
+    /// <summary>
+    /// Removes all lines added with <see cref="AddHeaderInfo"/>.
+    /// </summary>
+    public static void ClearHeaderInfo()
+    {
+        lock (HeaderInfo)
+        {
+            HeaderInfo.Clear();
+        }
+    }
+
     public static void CreateFile()
     {
         CreateFileAsync().GetAwaiter().GetResult();
@@ -173,6 +197,14 @@ public static class Logger
                 }
             }
 
+            string headerInfo;
+            lock (HeaderInfo)
+            {
+                headerInfo = HeaderInfo.Count == 0
+                    ? string.Empty
+                    : "\n\n" + string.Join("\n", HeaderInfo.Select(entry => $"{entry.Key}: {entry.Value}"));
+            }
+
             string info =
                 $"""
                  ----------
@@ -185,7 +217,7 @@ public static class Logger
                  CPU Cores: {Environment.ProcessorCount}
                  
                  Creation Time: {DateTime.Now.ToString("HH:mm:ss")}
-                 Log Level: {LogLevel}
+                 Log Level: {LogLevel}{headerInfo}
 
                  ----------
 
