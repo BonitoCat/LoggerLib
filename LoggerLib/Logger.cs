@@ -165,13 +165,13 @@ public static class Logger
 
         if (_stream != null)
         {
-            await _stream.FlushAsync();
+            await _stream.FlushAsync().ConfigureAwait(false);
             
             _stream.Dispose();
             _stream = null;
         }
 
-        await Semaphore.WaitAsync();
+        await Semaphore.WaitAsync().ConfigureAwait(false);
         try
         {
             Directory.CreateDirectory(LogDir);
@@ -228,7 +228,7 @@ public static class Logger
             
             if (LogToTerminal)
             {
-                await Console.Out.WriteAsync(info);
+                await Console.Out.WriteAsync(info).ConfigureAwait(false);
             }
             
             _stream = new FileStream(
@@ -296,17 +296,17 @@ public static class Logger
             throw new InvalidOperationException("File has not been created");
         }
         
-        await Semaphore.WaitAsync();
+        await Semaphore.WaitAsync().ConfigureAwait(false);
         
         try
         {
             byte[] buffer = BuildOutput(level, text);
-            await _stream.WriteAsync(buffer, 0, buffer.Length);
-            await _stream.FlushAsync();
+            await _stream.WriteAsync(buffer, 0, buffer.Length).ConfigureAwait(false);
+            await _stream.FlushAsync().ConfigureAwait(false);
             
             if (LogToTerminal)
             {
-                await Console.Out.WriteLineAsync(BuildTerminalOutput(level, text));
+                await Console.Out.WriteLineAsync(BuildTerminalOutput(level, text)).ConfigureAwait(false);
             }
         }
         catch { }
@@ -351,6 +351,9 @@ public static class Logger
         return $"[{DateTime.Now.ToString("HH:mm:ss")}] [{colorAnsi}{level}{LogColor.ResetAnsi}] --- {text}";
     }
 
+    // OnExit and the unhandled-exception handler wait synchronously for a log write. Every await in this class
+    // uses ConfigureAwait(false) so a write started on a UI thread never needs that thread to finish, which
+    // would deadlock when the process exits from it.
     private static void OnExit(object? sender, EventArgs e)
     {
         try
