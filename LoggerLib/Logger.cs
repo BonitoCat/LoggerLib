@@ -211,7 +211,7 @@ public static class Logger
 
             if (RuntimeInformation.IsOSPlatform(OSPlatform.Linux))
             {
-                chmod(filePath, (uint) (UnixFileModes.UserRW | UnixFileModes.GroupRX | UnixFileModes.OtherRX));
+                chmod(filePath, (uint) (UnixFileModes.UserRW | UnixFileModes.GroupRead | UnixFileModes.OtherRead));
                 
                 string? sudoUidStr = Environment.GetEnvironmentVariable("SUDO_UID");
                 string? sudoGidStr = Environment.GetEnvironmentVariable("SUDO_GID");
