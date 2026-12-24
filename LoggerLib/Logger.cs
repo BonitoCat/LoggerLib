@@ -49,11 +49,39 @@ public static class Logger
     /// </summary>
     public static bool LogToTerminal { get; set; }
 
+    /// <summary>
+    /// Returns text to put in front of a line (e.g. the ID of the running job), or null for none.
+    /// Called on the thread that logs, so it can read an <see cref="AsyncLocal{T}"/>. Must not log or throw.
+    /// </summary>
+    public static Func<string?>? LinePrefix { get; set; }
+
+    /// <summary>
+    /// If greater than 0, a new file is started before a line would make the current one larger than this.
+    /// </summary>
+    public static long MaxFileBytes { get; set; }
+
+    /// <summary>
+    /// If true, a new file is started with the first line of a new day.
+    /// </summary>
+    public static bool RotateDaily { get; set; }
+
+    /// <summary>
+    /// If true, log files created afterwards are only accessible for their owner (Linux and macOS).
+    /// </summary>
+    public static bool OwnerOnly { get; set; }
+
+    /// <summary>
+    /// The file that is currently written to, or null if none has been created.
+    /// </summary>
+    public static string? CurrentFilePath { get; private set; }
+
     public static bool HasFileBeenCreated { get; private set; }
     
     private static readonly SemaphoreSlim Semaphore = new(1, 1);
     private static readonly List<KeyValuePair<string, string>> HeaderInfo = [];
+    private static readonly AsyncLocal<bool> IsWriting = new();
     private static FileStream? _stream;
+    private static DateTime _fileDate;
 
     static Logger()
     {
@@ -89,7 +117,8 @@ public static class Logger
 
         AppDomain.CurrentDomain.FirstChanceException += (_, e) =>
         {
-            if (!LogFirstChance)
+            // An exception of the logger itself (e.g. disk full) would cause the next one, without end.
+            if (!LogFirstChance || IsWriting.Value)
             {
                 return;
             }
@@ -163,115 +192,164 @@ public static class Logger
             throw new NullReferenceException("LogDir has not been set");
         }
 
-        if (_stream != null)
-        {
-            await _stream.FlushAsync().ConfigureAwait(false);
-            
-            _stream.Dispose();
-            _stream = null;
-        }
-
         await Semaphore.WaitAsync().ConfigureAwait(false);
+        IsWriting.Value = true;
         try
         {
-            Directory.CreateDirectory(LogDir);
-
-            string date = DateTime.Now.ToString("yyyy-MM-dd");
-            string filePath = Path.Combine(LogDir, $"{date}.log");
-
-            List<string> filePaths = Directory.GetFiles(LogDir).ToList();
-            filePaths.Sort((a, b) => File.GetCreationTime(a).CompareTo(File.GetCreationTime(b)));
-
-            string? path = filePaths.Select(Path.GetFileNameWithoutExtension)
-                                    .LastOrDefault(path => path.StartsWith(date));
-            if (path != null)
-            {
-                string[] parts = path.Split('-');
-                if (parts.Length > 3 && int.TryParse(parts[parts.Length - 1], out int index))
-                {
-                    filePath = Path.Combine(LogDir, $"{date}-{index + 1}.log");
-                }
-                else
-                {
-                    filePath = Path.Combine(LogDir, $"{date}-1.log");
-                }
-            }
-
-            string headerInfo;
-            lock (HeaderInfo)
-            {
-                headerInfo = HeaderInfo.Count == 0
-                    ? string.Empty
-                    : "\n\n" + string.Join("\n", HeaderInfo.Select(entry => $"{entry.Key}: {entry.Value}"));
-            }
-
-            string info =
-                $"""
-                 ----------
-
-                 Machine: {Environment.MachineName}
-                 OS: {RuntimeInformation.OSDescription}
-                 OS Architecture: {RuntimeInformation.OSArchitecture}
-                 Process Architecture: {RuntimeInformation.ProcessArchitecture}
-                 Runtime: {RuntimeInformation.FrameworkDescription}
-                 CPU Cores: {Environment.ProcessorCount}
-                 
-                 Creation Time: {DateTime.Now.ToString("HH:mm:ss")}
-                 Log Level: {LogLevel}{headerInfo}
-
-                 ----------
-
-                 
-                 """;
-            
-            File.WriteAllText(filePath, info);
-            
-            if (LogToTerminal)
-            {
-                await Console.Out.WriteAsync(info).ConfigureAwait(false);
-            }
-            
-            _stream = new FileStream(
-                filePath,
-                FileMode.Append,
-                FileAccess.Write,
-                FileShare.Read,
-                4096,
-                useAsync: true);
-            
-            HasFileBeenCreated = true;
-
-            if (RuntimeInformation.IsOSPlatform(OSPlatform.Linux))
-            {
-                chmod(filePath, (uint) (UnixFileModes.UserRW | UnixFileModes.GroupRead | UnixFileModes.OtherRead));
-                
-                string? sudoUidStr = Environment.GetEnvironmentVariable("SUDO_UID");
-                string? sudoGidStr = Environment.GetEnvironmentVariable("SUDO_GID");
-
-                if (sudoUidStr != null && sudoGidStr != null &&
-                    uint.TryParse(sudoUidStr, out uint uid) &&
-                    uint.TryParse(sudoGidStr, out uint gid))
-                {
-                    chown(filePath, uid, gid);
-                }
-            }
-            
-            if (KeepLogs == -1)
-            {
-                return;
-            }
-            
-            while (KeepLogs < filePaths.Count + 1)
-            {
-                File.Delete(filePaths[0]);
-                filePaths.RemoveAt(0);
-            }
+            await OpenNewFileAsync(LogDir).ConfigureAwait(false);
         }
         catch { }
         finally
         {
+            IsWriting.Value = false;
             Semaphore.Release();
         }
+    }
+
+    // Must be called while holding the semaphore. The previous file stays in use until the new one is open, so
+    // a failure never leaves the logger without a file.
+    private static async Task OpenNewFileAsync(string logDir)
+    {
+        Directory.CreateDirectory(logDir);
+
+        DateTime now = DateTime.Now;
+        FileStream stream = CreateNextFile(logDir, now.ToString("yyyy-MM-dd"), out string filePath);
+        try
+        {
+            if (RuntimeInformation.IsOSPlatform(OSPlatform.Linux) || RuntimeInformation.IsOSPlatform(OSPlatform.OSX))
+            {
+                SetPermissions(filePath);
+            }
+
+            string info = BuildHeader(now);
+            byte[] buffer = Encoding.UTF8.GetBytes(info);
+            await stream.WriteAsync(buffer, 0, buffer.Length).ConfigureAwait(false);
+            await stream.FlushAsync().ConfigureAwait(false);
+
+            if (LogToTerminal)
+            {
+                await Console.Out.WriteAsync(info).ConfigureAwait(false);
+            }
+        }
+        catch
+        {
+            stream.Dispose();
+            throw;
+        }
+
+        FileStream? previous = _stream;
+        _stream = stream;
+        _fileDate = now.Date;
+        CurrentFilePath = filePath;
+        HasFileBeenCreated = true;
+        previous?.Dispose();
+
+        DeleteOldFiles(logDir, filePath);
+    }
+
+    // CreateNew fails if another process took the name in the meantime, so two processes never share a file.
+    private static FileStream CreateNextFile(string logDir, string date, out string filePath)
+    {
+        int index = -1;
+        foreach (string? name in Directory.GetFiles(logDir, $"{date}*.log").Select(Path.GetFileNameWithoutExtension))
+        {
+            if (name == date)
+            {
+                index = Math.Max(index, 0);
+            }
+            else if (name != null && name.StartsWith(date + "-") && int.TryParse(name.Substring(date.Length + 1), out int used))
+            {
+                index = Math.Max(index, used);
+            }
+        }
+
+        while (true)
+        {
+            index++;
+            filePath = Path.Combine(logDir, index == 0 ? $"{date}.log" : $"{date}-{index}.log");
+            try
+            {
+                return new FileStream(filePath, FileMode.CreateNew, FileAccess.Write, FileShare.Read, 4096, useAsync: true);
+            }
+            catch (IOException) when (File.Exists(filePath)) { }
+        }
+    }
+
+    private static void SetPermissions(string filePath)
+    {
+        UnixFileModes mode = UnixFileModes.UserRW;
+        if (!OwnerOnly)
+        {
+            mode |= UnixFileModes.GroupRead | UnixFileModes.OtherRead;
+        }
+        chmod(filePath, (uint) mode);
+
+        string? sudoUidStr = Environment.GetEnvironmentVariable("SUDO_UID");
+        string? sudoGidStr = Environment.GetEnvironmentVariable("SUDO_GID");
+
+        if (!OwnerOnly && sudoUidStr != null && sudoGidStr != null &&
+            uint.TryParse(sudoUidStr, out uint uid) &&
+            uint.TryParse(sudoGidStr, out uint gid))
+        {
+            chown(filePath, uid, gid);
+        }
+    }
+
+    private static string BuildHeader(DateTime now)
+    {
+        string headerInfo;
+        lock (HeaderInfo)
+        {
+            headerInfo = HeaderInfo.Count == 0
+                ? string.Empty
+                : "\n\n" + string.Join("\n", HeaderInfo.Select(entry => $"{entry.Key}: {entry.Value}"));
+        }
+
+        return
+            $"""
+             ----------
+
+             Machine: {Environment.MachineName}
+             OS: {RuntimeInformation.OSDescription}
+             OS Architecture: {RuntimeInformation.OSArchitecture}
+             Process Architecture: {RuntimeInformation.ProcessArchitecture}
+             Runtime: {RuntimeInformation.FrameworkDescription}
+             CPU Cores: {Environment.ProcessorCount}
+             
+             Creation Time: {now.ToString("HH:mm:ss")}
+             Log Level: {LogLevel}{headerInfo}
+
+             ----------
+
+             
+             """;
+    }
+
+    private static void DeleteOldFiles(string logDir, string currentFile)
+    {
+        if (KeepLogs == -1)
+        {
+            return;
+        }
+
+        List<string> older = Directory.GetFiles(logDir, "*.log")
+            .Where(path => path != currentFile)
+            .OrderBy(File.GetCreationTime)
+            .ToList();
+        foreach (string path in older.Take(Math.Max(0, older.Count + 1 - Math.Max(1, KeepLogs))))
+        {
+            try
+            {
+                File.Delete(path);
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { }
+        }
+    }
+
+    private static bool NeedsNewFile(int nextLineBytes)
+    {
+        return RotateDaily && DateTime.Now.Date != _fileDate
+            || MaxFileBytes > 0 && _stream!.Length > 0 && _stream.Length + nextLineBytes > MaxFileBytes;
     }
 
     public static async Task Log(LogLevel level, string text)
@@ -296,11 +374,27 @@ public static class Logger
             throw new InvalidOperationException("File has not been created");
         }
         
+        string? prefix = LinePrefix?.Invoke();
+        if (!string.IsNullOrEmpty(prefix))
+        {
+            text = $"{prefix} {text}";
+        }
+
         await Semaphore.WaitAsync().ConfigureAwait(false);
+        IsWriting.Value = true;
         
         try
         {
             byte[] buffer = BuildOutput(level, text);
+            if (LogDir != null && NeedsNewFile(buffer.Length))
+            {
+                try
+                {
+                    await OpenNewFileAsync(LogDir).ConfigureAwait(false);
+                }
+                catch { } // Keep writing to the current file.
+            }
+
             await _stream.WriteAsync(buffer, 0, buffer.Length).ConfigureAwait(false);
             await _stream.FlushAsync().ConfigureAwait(false);
             
@@ -312,6 +406,7 @@ public static class Logger
         catch { }
         finally
         {
+            IsWriting.Value = false;
             Semaphore.Release();
         }
     }
